@@ -1,1 +1,83 @@
+name: OCI Auto-Create A1.Flex
+
+on:
+  schedule:
+    # Jalan tiap 5 menit. GitHub kadang nunda beberapa menit kalau lagi sibuk, itu normal.
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}   # biar bisa dipicu manual dari tab Actions juga
+
+jobs:
+  try-create:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install OCI CLI
+        run: pip install oci-cli
+
+      - name: Susun ulang config & key OCI dari secrets
+        run: |
+          mkdir -p ~/.oci
+          echo "${{ secrets.OCI_CONFIG }}" > ~/.oci/config
+          echo "${{ secrets.OCI_PRIVATE_KEY }}" > ~/.oci/oci_api_key.pem
+          chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem
+          # pastikan key_file di config nunjuk ke path yang bener di runner ini,
+          # apa pun path aslinya di komputer lokal kamu
+          sed -i "s|^key_file=.*|key_file=$HOME/.oci/oci_api_key.pem|" ~/.oci/config
+
+      - name: Cek apakah instance sudah ada & jalan
+        id: check
+        run: |
+          existing=$(oci compute instance list \
+            --compartment-id "${{ secrets.COMPARTMENT_ID }}" \
+            --display-name "a1-instance" \
+            --lifecycle-state RUNNING \
+            --query "data[0].id" --raw-output 2>/dev/null || true)
+          if [ -n "$existing" ] && [ "$existing" != "null" ]; then
+            echo "already_running=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_running=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Coba buat instance
+        if: steps.check.outputs.already_running == 'false'
+        id: launch
+        run: |
+          result=$(oci compute instance launch \
+            --compartment-id "${{ secrets.COMPARTMENT_ID }}" \
+            --availability-domain "${{ secrets.AVAILABILITY_DOMAIN }}" \
+            --shape "VM.Standard.A1.Flex" \
+            --shape-config '{"ocpus": 4, "memoryInGBs": 24}' \
+            --display-name "a1-instance" \
+            --image-id "${{ secrets.IMAGE_ID }}" \
+            --subnet-id "${{ secrets.SUBNET_ID }}" \
+            --assign-public-ip true \
+            --metadata "{\"ssh_authorized_keys\": \"${{ secrets.SSH_PUBLIC_KEY }}\"}" \
+            --wait-for-state RUNNING \
+            2>&1) || true
+
+          echo "$result"
+
+          if echo "$result" | grep -q '"lifecycle-state": "RUNNING"'; then
+            public_ip=$(echo "$result" | grep -oP '"public-ip":\s*"\K[^"]+' | head -1)
+            echo "status=success" >> "$GITHUB_OUTPUT"
+            echo "public_ip=${public_ip:-cek console}" >> "$GITHUB_OUTPUT"
+          elif echo "$result" | grep -qi "Out of host capacity"; then
+            echo "status=capacity" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=error" >> "$GITHUB_OUTPUT"
+            echo "detail=$(echo "$result" | tail -3 | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notif Telegram — berhasil
+        if: steps.launch.outputs.status == 'success'
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            -d chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
+            -d text="Instance A1.Flex berhasil dibuat via GitHub Actions. IP publik: ${{ steps.launch.outputs.public_ip }}"
+
+      - name: Notif Telegram — error lain (bukan capacity)
+        if: steps.launch.outputs.status == 'error'
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            -d chat_id="${{ secrets.TELEGRAM_CHAT_ID }}" \
+            -d text="Error saat create instance via GitHub Actions: ${{ steps.launch.outputs.detail }}"
 
